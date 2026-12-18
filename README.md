@@ -71,6 +71,7 @@ Code under `app/` is bind-mounted. The API, the worker and the scheduler restart
 | Install git hooks (once per clone) | `uv run pre-commit install` |
 | All hooks on all files | `uv run pre-commit run --all-files` |
 | Migration round-trip check | `docker compose -f docker-compose.test.yml run --rm test sh -c "alembic upgrade head && alembic check && alembic downgrade base && alembic upgrade head"` |
+| Check outbound internet from a container | `docker compose exec worker python -m app.cli http-check https://example.com` |
 | Send a test email (checks SMTP settings) | `docker compose exec api python -m app.cli send-test-email --to you@example.com` |
 | Create a superuser | `docker compose exec api python -m app.cli create-superuser --email you@example.com` |
 | psql | `docker compose exec db sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB'` |
@@ -91,6 +92,7 @@ app/
 │   ├── oauth2.py           # OAuth2 scheme, Scope enum, role → scopes
 │   ├── internal_auth.py    # service-to-service tokens (worker → api)
 │   ├── internal_client.py  # InternalApiClient: sync httpx client for /internal
+│   ├── http_client.py      # HttpClient / AsyncHttpClient for third-party APIs
 │   └── redis.py            # shared async Redis client
 ├── db/
 │   ├── base.py             # Base, naming convention, UUID/timestamp mixins
@@ -110,7 +112,8 @@ app/
 │   ├── runner.py           # run_async(): call async code from a task
 │   └── tasks.py            # system tasks (system.ping, system.report_stats)
 ├── common/pagination.py    # Pagination dependency + Page[T]
-├── cli.py                  # python -m app.cli bootstrap | create-superuser | send-test-email
+├── cli.py                  # python -m app.cli bootstrap | create-superuser | send-test-email | http-check
+├── integrations/<provider>/ # third-party API clients (settings, schemas, client)
 ├── modules/notifications/  # email: service (queue), tasks (send), templates/, sender
 └── modules/<domain>/       # one folder per business domain
     ├── models.py           # SQLAlchemy models
@@ -317,6 +320,54 @@ with InternalApiClient.from_settings() as api:
 - **Adding an endpoint:** add the route to `app/api/internal/router.py`. It needs no auth code of
   its own.
 
+### Calling external APIs
+
+Use the shared clients in `app/core/http_client.py` for every third-party call:
+
+```python
+from app.core.http_client import AsyncHttpClient, HttpClient
+
+# in a service (async)
+async with AsyncHttpClient("acme", base_url="https://api.acme.com",
+                           headers={"Authorization": f"Bearer {key}"}) as acme:
+    item = (await acme.get("/v1/items/42")).json()
+
+# in a Celery task (sync)
+with HttpClient("acme", base_url="https://api.acme.com") as acme:
+    acme.post("/v1/orders", json=payload, headers={"Idempotency-Key": order_id}, idempotent=True)
+```
+
+- **Timeouts:** always on. The defaults are 10 s overall and 5 s to connect (`HTTP_CLIENT_*`), or
+  pass `timeout=` per client.
+- **Retries:** with exponential backoff and jitter, only where repeating can't do the work twice:
+  - GET, HEAD, OPTIONS, PUT and DELETE retry on connection errors, timeouts, 429 and 500/502/503/504.
+  - POST and PATCH retry only if the request never reached the server, or on 429.
+  - Pass `idempotent=True` when the provider deduplicates, for example with an idempotency key.
+  - `Retry-After` is honoured. A failed certificate check is never retried.
+- **Errors:** after the retries, failures raise
+  - `ExternalServiceError` (502 `upstream_error`) for a 4xx reply. `upstream_status` and
+    `response` show what the provider said.
+  - `ExternalServiceUnavailableError` (502 `upstream_unavailable`) when the provider is down or
+    keeps failing.
+  - `ExternalServiceTimeoutError` (504 `upstream_timeout`) when it doesn't answer in time.
+
+  Raised in a request, they become the standard error response, and API clients never see the
+  provider's error body. In a Celery task, put `ExternalServiceUnavailableError` in
+  `autoretry_for`. Pass `raise_for_status=False` to handle statuses yourself (a 404, say).
+- **Logging:** one line per call (plus one per retry) with provider, method, host + path, status,
+  duration and attempts. Query strings, headers and bodies are never logged, and httpx's own
+  logger (which prints full URLs) is set to WARNING.
+- **Request id:** each call sends the current `X-Request-ID`.
+- **Where to call from:** a service or a Celery task, never a router. Prefer a task for anything
+  slow or unreliable: the worker retries, and the user doesn't wait.
+- **One package per provider:** `app/integrations/<provider>/` with `settings.py`
+  (`<PROVIDER>_*` env vars, API key as `SecretStr`), `schemas.py` and `client.py`.
+- **Reuse clients:** each client has its own connection pool. For a provider called on many
+  requests, create one in the app lifespan instead of per call.
+- **Tests:** pass `transport=httpx.MockTransport(handler)` and `sleep=` (to skip real waits). See
+  `tests/unit/core/test_http_client.py`. Tests never reach the internet.
+- **Not for our own services:** worker → API calls use `InternalApiClient` (see Internal API).
+
 ### Adding a module
 
 1. Create `app/modules/<name>/` with the files shown in the structure above.
@@ -330,13 +381,16 @@ with InternalApiClient.from_settings() as api:
 |---|---|---|
 | api | `public`, `internal` | `${API_PORT:-8000}` |
 | migrate (one-shot) | `internal` | none |
-| worker | `internal` | none |
+| worker | `internal`, `egress` | none |
 | mailpit (dev only) | `public`, `internal` | `${MAILPIT_UI_PORT:-8025}` (UI) |
 | scheduler | `internal` | none |
 | db | `internal` | none |
 | redis | `internal` | none |
 
 `internal` is created with `internal: true`, so its containers have no route to the internet.
+`egress` is an ordinary network with no published ports: the worker can connect out (SMTP server,
+third-party APIs), but nothing can connect in. The API reaches the internet through `public`. The
+scheduler, db and redis stay internal-only.
 Services reach each other by service name (`db:5432`, `redis:6379`). Startup order is enforced with
 healthchecks: `db`/`redis` must be healthy and `migrate` must exit 0 before `api`, `worker` and
 `scheduler` start. The API publishes jobs to Redis and the worker consumes them. The worker calls back into
@@ -409,6 +463,11 @@ If the Docker build fails with `invalid peer certificate: UnknownIssuer`, a TLS-
 re-signing HTTPS traffic. Export its root CA as PEM into `docker/certs/<name>.crt` and rebuild. The
 image installs every `*.crt` file in that folder. These files are gitignored because they are
 specific to each machine.
+
+If outbound calls from the app then fail with `CERTIFICATE_VERIFY_FAILED ... Missing Authority Key
+Identifier`, the proxy's certificates break a rule that Python 3.13 enforces. Set
+`HTTP_CLIENT_X509_STRICT=false` in that machine's `.env`. The certificate chain and hostname are
+still verified; leave it `true` everywhere else. Check with `python -m app.cli http-check`.
 
 ## Roadmap
 

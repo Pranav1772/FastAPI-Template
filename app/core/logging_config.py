@@ -96,6 +96,10 @@ def setup_logging(settings: LogSettings, service_name: str) -> None:
                 # Our middleware logs each request, so silence the duplicate.
                 "uvicorn.access": {"handlers": [], "level": "WARNING", "propagate": True},
                 "sqlalchemy.engine": {"level": "WARNING"},
+                # httpx logs full URLs, query strings (API keys, emails) included.
+                # app.core.http_client logs each call without them.
+                "httpx": {"level": "WARNING"},
+                "httpcore": {"level": "WARNING"},
             },
         }
     )

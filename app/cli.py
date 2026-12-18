@@ -10,6 +10,10 @@ python -m app.cli create-superuser --email admin@example.com
 
 python -m app.cli send-test-email --to you@example.com
     Send one email right now (no queue) to check the EMAIL_SMTP_* settings.
+
+python -m app.cli http-check https://example.com
+    Make one GET through the shared external HTTP client, to check that this
+    container can reach the internet (network, DNS, proxy, CA certificates).
 """
 
 import argparse
@@ -18,10 +22,12 @@ import getpass
 import logging
 import sys
 
+import httpx
 from pydantic import ValidationError
 
 from app.core.config import get_settings
 from app.core.exceptions import ConflictError
+from app.core.http_client import ExternalServiceError, HttpClient
 from app.core.logging_config import setup_logging
 from app.db.session import SessionLocal, engine
 from app.modules.notifications.sender import OutgoingEmail, get_email_sender
@@ -77,12 +83,26 @@ def _send_test_email(to: str) -> int:
     return 0
 
 
+def _http_check(url: str) -> int:
+    shown = str(httpx.URL(url).copy_with(query=None))  # query strings may hold keys
+    try:
+        with HttpClient("http-check") as client:
+            response = client.get(url, raise_for_status=False)
+    except ExternalServiceError as exc:
+        logger.error("Could not reach %s: %s %s", shown, exc.code, exc.__cause__ or "")
+        return 1
+    logger.info("Reached %s: HTTP %s", shown, response.status_code)
+    return 0
+
+
 async def _run(args: argparse.Namespace) -> int:
     try:
         if args.command == "bootstrap":
             return await _bootstrap()
         if args.command == "send-test-email":
             return _send_test_email(args.to)
+        if args.command == "http-check":
+            return _http_check(args.url)
         password = args.password or getpass.getpass("Password: ")
         return await _create_superuser(args.email, password)
     finally:
@@ -98,6 +118,8 @@ def main() -> None:
     create.add_argument("--password", help="Prompted if omitted (preferred)")
     test_email = commands.add_parser("send-test-email", help="Check SMTP settings")
     test_email.add_argument("--to", required=True)
+    http_check = commands.add_parser("http-check", help="Check outbound internet access")
+    http_check.add_argument("url")
 
     args = parser.parse_args()
     setup_logging(get_settings().log, service_name="cli")

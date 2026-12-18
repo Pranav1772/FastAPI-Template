@@ -138,6 +138,30 @@ class InternalSettings(EnvSettings):
         return value
 
 
+class HttpClientSettings(EnvSettings):
+    """Defaults for outbound calls to third-party APIs (app/core/http_client.py).
+
+    Not used for calls between our own containers; see InternalSettings."""
+
+    model_config = SettingsConfigDict(env_prefix="HTTP_CLIENT_")
+
+    timeout_seconds: float = Field(default=10, gt=0)
+    connect_timeout_seconds: float = Field(default=5, gt=0)
+    # Extra attempts after the first one, for failures that are safe to retry.
+    max_retries: int = Field(default=2, ge=0, le=10)
+    # Exponential backoff: ~backoff, 2x, 4x ... capped at backoff_max, with jitter.
+    backoff_seconds: float = Field(default=0.5, ge=0)
+    backoff_max_seconds: float = Field(default=10, ge=0)
+    # Honour HTTP(S)_PROXY / NO_PROXY and SSL_CERT_FILE (the image points it at
+    # the system CA bundle, which includes any corporate CA from docker/certs/).
+    trust_env: bool = True
+    # Python 3.13+ rejects certificates that break some RFC 5280 rules. TLS-inspecting
+    # corporate proxies often issue such certificates; set false on those machines only.
+    # The certificate chain and hostname are verified either way.
+    x509_strict: bool = True
+    user_agent: str = "fastapi-template"
+
+
 def _is_dev_secret(secret: SecretStr) -> bool:
     value = secret.get_secret_value()
     return value in (INSECURE_DEV_SECRET, INSECURE_DEV_INTERNAL_SECRET) or value.startswith(
@@ -154,6 +178,7 @@ class Settings(BaseModel):
     celery: CelerySettings = Field(default_factory=CelerySettings)
     email: EmailSettings = Field(default_factory=EmailSettings)
     internal: InternalSettings = Field(default_factory=InternalSettings)
+    http: HttpClientSettings = Field(default_factory=HttpClientSettings)
 
     @model_validator(mode="after")
     def _no_dev_secrets_in_deployed_envs(self) -> Self:

@@ -3,8 +3,10 @@
 # Networks:
 #   public   - the only network with published ports (api, mailpit UI)
 #   internal - internal: true, no route to the outside; db, redis, worker and
-#              scheduler live only here and reach each other by service name.
+#              scheduler are on it and reach each other by service name.
 #              api and worker talk through the Redis broker on this network.
+#   egress   - outbound internet only (no published ports, so nothing can
+#              connect in). The worker joins it for SMTP and third-party APIs.
 
 name: fastapi-template
 
@@ -58,6 +60,8 @@ services:
     environment:
       SERVICE_NAME: worker
       WATCHFILES_FORCE_POLLING: "true"
+    # internal: db, redis, api. egress: SMTP server and third-party APIs.
+    networks: [internal, egress]
     depends_on: &backing-services
       db:
         condition: service_healthy
@@ -142,6 +146,7 @@ networks:
   public:
   internal:
     internal: true
+  egress:
 
 volumes:
   pgdata:
