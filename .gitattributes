@@ -1,0 +1,4 @@
+# Keep LF endings so files copied into Linux containers work on Windows checkouts.
+* text=auto eol=lf
+*.png binary
+*.jpg binary

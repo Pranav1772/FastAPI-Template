@@ -1,0 +1,148 @@
+# Development stack.  Usage:  docker compose up --build
+#
+# Networks:
+#   public   - the only network with published ports (api, mailpit UI)
+#   internal - internal: true, no route to the outside; db, redis, worker and
+#              scheduler live only here and reach each other by service name.
+#              api and worker talk through the Redis broker on this network.
+
+name: fastapi-template
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+    target: dev
+  image: fastapi-template:dev
+  env_file: .env
+  volumes:
+    - ./app:/app/app
+    - ./tests:/app/tests
+    - ./alembic.ini:/app/alembic.ini
+  networks: [internal]
+
+services:
+  api:
+    <<: *app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app
+    environment:
+      SERVICE_NAME: api
+      # Bind mounts from Windows/macOS don't emit inotify events; poll instead.
+      WATCHFILES_FORCE_POLLING: "true"
+    ports:
+      - "${API_PORT:-8000}:8000"
+    networks: [public, internal]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # Celery worker: consumes every queue. Restarts on code changes (watchfiles).
+  # Scale with: docker compose up -d --scale worker=3
+  worker:
+    <<: *app
+    command: >-
+      watchfiles --filter python
+      "celery -A app.worker.celery_app worker -Q default,maintenance,emails --concurrency 2 -n worker@%h"
+      app
+    environment:
+      SERVICE_NAME: worker
+      WATCHFILES_FORCE_POLLING: "true"
+    depends_on: &backing-services
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping -d worker@$$HOSTNAME --timeout 5"]
+      interval: 30s
+      timeout: 15s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+
+  # Celery beat: publishes periodic jobs (app/worker/schedule.py). Run exactly one.
+  scheduler:
+    <<: *app
+    command: >-
+      watchfiles --filter python
+      "celery -A app.worker.celery_app beat --schedule /tmp/celerybeat-schedule --pidfile="
+      app
+    environment:
+      SERVICE_NAME: scheduler
+      WATCHFILES_FORCE_POLLING: "true"
+    depends_on: *backing-services
+    restart: unless-stopped
+
+  # One-shot: applies migrations + creates the first superuser, then exits.
+  # api, worker and scheduler wait for it to succeed.
+  migrate:
+    <<: *app
+    command: sh -c "alembic upgrade head && python -m app.cli bootstrap"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # Dev mail catcher: accepts all SMTP on mailpit:1025, web UI on :8025.
+  # Not started in prod (see docker-compose.prod.yml).
+  mailpit:
+    image: axllent/mailpit:v1.35
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "true"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+      MP_MAX_MESSAGES: "1000"
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+    networks: [public, internal]
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata:/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+networks:
+  public:
+  internal:
+    internal: true
+
+volumes:
+  pgdata:
+  redisdata:

@@ -1,0 +1,378 @@
+# FastAPI Template
+
+Production-style FastAPI backend template. Everything runs in Docker: API, database, cache, a Celery
+background worker, a Celery beat scheduler and (in dev) a Mailpit mail catcher. Dependencies are managed with [uv](https://docs.astral.sh/uv/).
+
+| | |
+|---|---|
+| Framework | FastAPI, Pydantic v2, pydantic-settings |
+| Database | PostgreSQL 16, SQLAlchemy 2.0 (async, asyncpg), Alembic |
+| Cache / broker | Redis 7 |
+| Background jobs | Celery 5 (worker + beat) |
+| Email | SMTP (stdlib) + Jinja2 templates; Mailpit in dev |
+| Testing | pytest, pytest-asyncio, httpx, pytest-cov |
+| Tooling | uv, Ruff (lint and format), mypy (strict), pre-commit, GitHub Actions |
+
+## Quick start
+
+```bash
+cp .env.example .env            # then change DB_PASSWORD
+docker compose up -d --build    # db → redis → migrate → api, worker, scheduler
+```
+
+- API docs: http://localhost:8000/docs
+- Liveness: http://localhost:8000/health/live
+- Readiness (DB + Redis): http://localhost:8000/health/ready
+- Mailpit (every email the app sends in dev): http://localhost:8025
+
+On first start the `migrate` service creates a superuser from `AUTH_FIRST_SUPERUSER_EMAIL` and
+`AUTH_FIRST_SUPERUSER_PASSWORD`. In `/docs`, click **Authorize** and log in with that email and
+password.
+
+Code under `app/` is bind-mounted. The API, the worker and the scheduler restart when you save a file.
+
+## Common commands
+
+`make help` lists all of them. If you don't have `make` on Windows, run the commands below directly.
+
+| Task | Command |
+|---|---|
+| Start / stop | `docker compose up -d --build` / `docker compose down` |
+| Logs | `docker compose logs -f api worker scheduler` |
+| Ping the workers | `docker compose exec worker celery -A app.worker.celery_app inspect ping` |
+| Queues a worker consumes | `docker compose exec worker celery -A app.worker.celery_app inspect active_queues` |
+| Scale workers | `docker compose up -d --scale worker=3` |
+| Full test suite (isolated DB) | `docker compose -f docker-compose.test.yml run --rm --build test` then `docker compose -f docker-compose.test.yml down -v` |
+| Unit tests only (no Docker) | `uv run pytest tests/unit` |
+| New migration | `docker compose run --rm api alembic revision --autogenerate -m "add orders table"` |
+| Apply migrations | `docker compose run --rm api alembic upgrade head` |
+| Models match migrations? | `docker compose exec api alembic check` |
+| Lint / format / types | `uv run ruff check .` / `uv run ruff format .` / `uv run mypy` |
+| Install git hooks (once per clone) | `uv run pre-commit install` |
+| All hooks on all files | `uv run pre-commit run --all-files` |
+| Migration round-trip check | `docker compose -f docker-compose.test.yml run --rm test sh -c "alembic upgrade head && alembic check && alembic downgrade base && alembic upgrade head"` |
+| Send a test email (checks SMTP settings) | `docker compose exec api python -m app.cli send-test-email --to you@example.com` |
+| Create a superuser | `docker compose exec api python -m app.cli create-superuser --email you@example.com` |
+| psql | `docker compose exec db sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB'` |
+
+## Project structure
+
+```
+app/
+├── main.py                 # app factory: middleware, exception handlers, routers
+├── core/                   # cross-cutting concerns
+│   ├── config.py           # root Settings composed of per-concern groups
+│   ├── settings_base.py    # shared .env loading for every settings group
+│   ├── logging_config.py   # LogSettings + setup_logging() (json | console)
+│   ├── email_config.py     # EmailSettings (EMAIL_*: SMTP host, TLS mode, sender)
+│   ├── middleware.py       # X-Request-ID + one access-log line per request
+│   ├── exceptions.py       # AppError hierarchy + uniform error responses
+│   ├── security.py         # argon2 passwords, JWT access tokens, refresh-token hashing
+│   ├── oauth2.py           # OAuth2 scheme, Scope enum, role → scopes
+│   ├── internal_auth.py    # service-to-service tokens (worker → api)
+│   ├── internal_client.py  # InternalApiClient: sync httpx client for /internal
+│   └── redis.py            # shared async Redis client
+├── db/
+│   ├── base.py             # Base, naming convention, UUID/timestamp mixins
+│   ├── session.py          # async engine, get_db, task_session (for Celery tasks)
+│   ├── models.py           # model registry (Alembic + tests import this)
+│   └── migrations/         # Alembic
+├── api/
+│   ├── deps.py             # shared dependencies (DbSession, SettingsDep)
+│   ├── health.py           # /health/live, /health/ready
+│   ├── internal/           # /internal/* for other services (service token, hidden from docs)
+│   └── v1/router.py        # mounts every module router under /api/v1
+├── worker/
+│   ├── celery_app.py       # Celery instance + config; TASK_MODULES lists task modules
+│   ├── queues.py           # TaskQueue enum + task → queue routing
+│   ├── schedule.py         # beat schedule (periodic jobs)
+│   ├── signals.py          # logging setup + request-id propagation
+│   ├── runner.py           # run_async(): call async code from a task
+│   └── tasks.py            # system tasks (system.ping, system.report_stats)
+├── common/pagination.py    # Pagination dependency + Page[T]
+├── cli.py                  # python -m app.cli bootstrap | create-superuser | send-test-email
+├── modules/notifications/  # email: service (queue), tasks (send), templates/, sender
+└── modules/<domain>/       # one folder per business domain
+    ├── models.py           # SQLAlchemy models
+    ├── schemas.py          # Pydantic request/response models
+    ├── repository.py       # DB queries only (flush, never commit)
+    ├── service.py          # business rules, owns the commit
+    ├── dependencies.py     # FastAPI wiring for the service
+    ├── router.py           # HTTP layer only
+    └── tasks.py            # Celery tasks for this domain (optional)
+tests/
+├── conftest.py             # DB-per-test transaction rollback, HTTP clients
+├── factories/              # test-data builders
+├── unit/                   # no I/O: mocked repositories, pure functions
+└── integration/            # real HTTP → real Postgres/Redis
+docker/
+├── Dockerfile              # multi-stage: base → deps → dev | prod
+└── certs/                  # optional extra root CAs (corporate proxy)
+```
+
+**Layering rule:** `router → service → repository → model`. A router never queries the DB, and a
+repository never commits. Because of this, services can be unit-tested with a mocked repository.
+
+## Conventions
+
+| Thing | Convention | Example |
+|---|---|---|
+| Files / modules | `snake_case` | `user_service.py`, `logging_config.py` |
+| Classes | `PascalCase` + role suffix | `UserService`, `UserRepository` |
+| Schemas | `<Entity>Create / Update / Read` | `UserCreate`, `UserRead` |
+| Functions | verb first | `get_user_by_email`, `create_user` |
+| Tables | plural `snake_case` | `users`, `order_items` |
+| Constraints | automatic via naming convention | `pk_users`, `ix_users_email` |
+| Routes | plural nouns, kebab-case, versioned | `/api/v1/users/{user_id}` |
+| Env vars | `UPPER_SNAKE`, prefixed by group | `APP_ENV`, `DB_HOST`, `LOG_LEVEL` |
+| Error codes | `snake_case`, domain-prefixed | `user_not_found`, `user_email_taken` |
+| Task names | `<module>.<action>` | `auth.purge_expired_refresh_tokens` |
+| Beat entries | kebab-case | `purge-expired-refresh-tokens` |
+| Tests | `test_<unit>_<scenario>_<expected>` | `test_create_user_duplicate_email_returns_409` |
+
+### Errors
+
+Every error uses the same response shape:
+
+```json
+{"error": {"code": "user_not_found", "message": "User not found.", "details": null}}
+```
+
+To return an error, raise an `AppError` subclass (`NotFoundError`, `ConflictError`, and so on)
+from a service. Don't raise `HTTPException` in business code.
+
+### Authentication (OAuth2 + JWT)
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/auth/register` | Sign up as a regular user |
+| `POST /api/v1/auth/token` | OAuth2 password grant (form: `username`=email, `password`, optional `scope`) |
+| `POST /api/v1/auth/refresh` | Exchange a refresh token for a new pair (rotation) |
+| `POST /api/v1/auth/logout` | Revoke the current access token and, optionally, the refresh token |
+| `GET/PATCH /api/v1/users/me` | Own profile (scope `me`) |
+| `/api/v1/users[/{id}]` | Administration (scopes `users:read`, `users:write`) |
+
+- **Access token:** a JWT that lives 15 minutes. It carries `sub`, `jti`, `scope`, `iss`, `aud`,
+  `iat` and `exp`. It is stateless, but logout puts its `jti` on a Redis denylist until it expires.
+- **Refresh token:** a random string that lives 7 days. Only its SHA-256 hash is stored, in
+  `refresh_tokens`. Each refresh revokes the old token and issues a new one in the same *family*.
+  If a revoked token is used again, the whole family is revoked, because that usually means the
+  token was stolen.
+- **Scopes:** roles decide which scopes a user may hold (`app/core/oauth2.py`). Regular users get
+  `me`, and superusers get every scope. A client may ask for fewer. Routes declare what they need:
+
+  ```python
+  @router.get("/orders", dependencies=[Security(get_current_user, scopes=[Scope.ORDERS_READ])])
+  async def list_orders(user: CurrentUser): ...
+  ```
+- The user is loaded on every request, so deactivating or deleting a user takes effect
+  immediately. Changing a password or disabling an account revokes all of that user's refresh
+  tokens.
+- **Errors:** 401 responses use the codes `invalid_credentials`, `token_expired`, `invalid_token`,
+  `token_revoked`, `inactive_user` and `refresh_token_reused`. A missing scope returns 403
+  `insufficient_scope`. All of them include a `WWW-Authenticate` header as RFC 6750 requires.
+- **Adding a permission:** add a member to `Scope` with a description, add it to the role's set,
+  and use it in a route.
+- When `APP_ENV` is `staging` or `prod`, startup fails if `AUTH_JWT_SECRET_KEY` is still the
+  default value.
+
+### Logging
+
+Call `setup_logging(settings.log, service_name=...)` once per process. Every line carries
+`service` and `request_id`. Set `LOG_FORMAT=json` in deployed environments and `console` locally.
+The worker and scheduler set this up through a Celery signal and take their service name from
+`SERVICE_NAME`.
+
+### Background jobs (Celery)
+
+```python
+# app/modules/orders/tasks.py
+@celery_app.task(name="orders.send_receipt", autoretry_for=(OperationalError,), retry_backoff=True)
+def send_receipt_task(order_id: str) -> None:
+    async def _run() -> None:
+        async with task_session() as session:  # not get_db / SessionLocal
+            ...
+
+    run_async(_run())
+
+
+# in a service or router
+send_receipt_task.delay(str(order.id))
+```
+
+- **Adding tasks:** put them in `app/modules/<name>/tasks.py`, add that module to `TASK_MODULES` in
+  `app/worker/celery_app.py`, and route it in `app/worker/queues.py` if it shouldn't go to `default`.
+- **Arguments** are JSON, so pass ids, not ORM objects.
+- **Idempotent tasks:** `task_acks_late` is on, so if a worker dies mid-task the job runs again.
+  Write tasks so that running twice is harmless.
+- **Async code:** tasks are sync functions. Wrap async code in `run_async()` and use
+  `task_session()`, which opens its own connection, because the API's pooled engine belongs to
+  another event loop.
+- **Request id:** when the API enqueues a job, the current `X-Request-ID` travels in the message
+  headers, and every log line the task writes carries it. Jobs started by beat use their task id.
+- **Queues:** `default`, `maintenance` and `emails`. The dev worker consumes all three. In production you can run
+  separate workers per queue (`-Q maintenance`) so housekeeping never delays user-facing jobs.
+- **Periodic jobs** live in `app/worker/schedule.py` (UTC). Run exactly one scheduler, or every
+  job runs once per scheduler. The template ships with an hourly purge of expired refresh tokens and a stats report every
+  15 minutes (`system.report_stats`, which calls the internal API).
+- **Settings:** `CELERY_BROKER_URL` (Redis db 1) and `CELERY_RESULT_BACKEND` (Redis db 2), kept
+  apart from the app cache (db 0). Time limits are 300 s hard and 240 s soft by default.
+
+### Email
+
+```python
+# in a service, after the commit
+await self.notifications.send_welcome(email=user.email, full_name=user.full_name)
+```
+
+- **Flow:** a service calls `NotificationService` after it commits. That queues
+  `notifications.send_email` on the `emails` queue. The worker renders the template and sends it
+  over SMTP. A rolled-back change therefore never sends mail, and a slow SMTP server never slows a
+  request.
+- **Emails sent today:**
+  - *Welcome:* on self-registration only. Admin-created users and the bootstrap superuser get none.
+  - *Password changed:* when a user changes their own password or an admin resets it. It goes to
+    the address on record *before* the change, so an attacker who changes the email and the
+    password together still alerts the real owner.
+- **Templates:** `app/modules/notifications/templates/<name>/` holds `subject.txt`, `body.txt` and
+  `body.html` (which extends `base.html`). They render with Jinja2: HTML is autoescaped and a
+  missing variable is an error. Each also gets `app_name` and `frontend_url` (`APP_FRONTEND_URL`).
+- **Adding an email:** add a member to `EmailTemplate`, create its folder, add a
+  `NotificationService.send_<name>()` method, and add sample context to
+  `tests/unit/notifications/test_templates.py`.
+- **Failures:**
+  - Network and SMTP errors retry with exponential backoff, up to 5 times within about 30 minutes.
+    A refused recipient is not retried.
+  - If the broker is down when a job is queued, the error is logged and the request still
+    succeeds.
+  - Delivery is at-least-once, so a worker crash mid-send can send an email twice.
+- **Privacy:** recipients are never logged.
+- **Settings:** `EMAIL_*` in `app/core/email_config.py`. Dev defaults point at Mailpit
+  (`mailpit:1025`, no TLS). In production, set `EMAIL_SMTP_HOST`, port, credentials and
+  `EMAIL_SECURITY` (`starttls` on 587 or `ssl` on 465). With `APP_ENV=staging|prod`, startup fails
+  while the host is still `mailpit`. `EMAIL_ENABLED=false` logs mail instead of sending it, which
+  the test stack uses.
+- **Tests:** API tests capture queued emails in the `outbox` fixture, so nothing reaches the broker:
+
+  ```python
+  async def test_register_queues_welcome_email(client, outbox): ...
+  ```
+
+### Internal API (service-to-service)
+
+The worker (and any future service) calls the API at `http://api:8000/internal/...` over the
+internal Docker network:
+
+```python
+from app.core.internal_client import InternalApiClient
+
+with InternalApiClient.from_settings() as api:
+    stats = api.get("/internal/stats")
+```
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /internal/ping` | Checks connectivity and credentials; returns the caller's name |
+| `GET /internal/stats` | User and active-session counts (used by the `system.report_stats` beat job) |
+| `GET /internal/users/{id}` | One user, for jobs that need current user data |
+
+- **Auth:** each call sends a JWT the client creates itself. Its `sub` is the caller's service
+  name (`SERVICE_NAME`), its audience is `internal-api`, and it lives 60 s. It is signed with
+  `INTERNAL_SECRET_KEY`, a different key from user tokens, so a user's token is never accepted
+  here.
+- **Allowed callers:** only services listed in `INTERNAL_ALLOWED_CALLERS` (default
+  `["worker","scheduler"]`) get through. Any other service name gets 403 `service_not_allowed`.
+- **Error codes:** `service_token_missing`, `service_token_expired`, `invalid_service_token`
+  (401) and `service_not_allowed` (403). The client raises them as `InternalApiError`.
+- **Protection by design:** the auth dependency sits on the router, so no route can be added
+  without it. The routes are also hidden from `/docs`.
+- **Request id:** the client forwards `X-Request-ID`, so one id follows a job across
+  API → worker → API.
+- **Proxy:** the client ignores `HTTP(S)_PROXY`, so internal traffic never goes through a
+  corporate proxy.
+- **Startup checks:** in staging/prod, startup fails if `INTERNAL_SECRET_KEY` is a default value or
+  equals `AUTH_JWT_SECRET_KEY`.
+- **Production:** `/internal` is still served on the API's public port (it answers 401 without a
+  token). Block `/internal` at your reverse proxy or load balancer as a second layer.
+- **Adding an endpoint:** add the route to `app/api/internal/router.py`. It needs no auth code of
+  its own.
+
+### Adding a module
+
+1. Create `app/modules/<name>/` with the files shown in the structure above.
+2. Import its models in `app/db/models.py`.
+3. Include its router in `app/api/v1/router.py`.
+4. Autogenerate a migration and review it before you commit.
+
+## Docker networking
+
+| Service | Networks | Published port |
+|---|---|---|
+| api | `public`, `internal` | `${API_PORT:-8000}` |
+| migrate (one-shot) | `internal` | none |
+| worker | `internal` | none |
+| mailpit (dev only) | `public`, `internal` | `${MAILPIT_UI_PORT:-8025}` (UI) |
+| scheduler | `internal` | none |
+| db | `internal` | none |
+| redis | `internal` | none |
+
+`internal` is created with `internal: true`, so its containers have no route to the internet.
+Services reach each other by service name (`db:5432`, `redis:6379`). Startup order is enforced with
+healthchecks: `db`/`redis` must be healthy and `migrate` must exit 0 before `api`, `worker` and
+`scheduler` start. The API publishes jobs to Redis and the worker consumes them. The worker calls back into
+the API over HTTP at `http://api:8000/internal/*` with a service token (see Internal API). The worker's healthcheck is `celery inspect ping`.
+
+## Testing
+
+- **Unit tests** (`tests/unit`) need nothing external.
+- **Integration tests** (`tests/integration`) run in `docker-compose.test.yml` against a separate
+  in-memory Postgres and Redis. Each test runs in a transaction that is rolled back, so tests stay
+  independent. The integration fixtures refuse to run unless `APP_ENV=test`, so they can never
+  drop your dev database.
+
+## Quality gates: pre-commit and CI
+
+**Pre-commit** (`.pre-commit-config.yaml`) runs on every `git commit`:
+
+- **File hygiene:** trailing whitespace, final newline, LF line endings, valid YAML/TOML, merge
+  markers, files over 500 KB, private keys.
+- **Secrets:** a guard that refuses any `.env*` file except `.env.example`.
+- **Locked dependencies:** `uv lock --check` fails if `pyproject.toml` and `uv.lock` disagree.
+- **Code:** `ruff check --fix`, `ruff format` and `mypy` (strict). They run through `uv run`, so
+  they use the versions in `uv.lock`, the same ones CI and your editor use.
+
+The hooks need `uv` on your `PATH`, including when you commit from an IDE.
+
+**CI** (`.github/workflows/ci.yml`) runs on pull requests and on pushes to `main`:
+
+| Job | What it checks |
+|---|---|
+| Lint and type-check | `pre-commit run --all-files`, the same hooks as above |
+| Unit tests | `pytest tests/unit` (no services) |
+| Migrations and full suite | In the Docker test stack: migration upgrade → `alembic check` (models match migrations) → downgrade to base → upgrade. Then the full suite, which fails if coverage drops below 85% (`fail_under` in `pyproject.toml`) |
+| Production image | The `prod` target builds and imports the app, and all three compose files are valid |
+
+Docker layers are cached between runs. Dependabot (`.github/dependabot.yml`) opens weekly update
+PRs for Python packages (uv), GitHub Actions and base images.
+
+`make ci` runs the same checks locally, except the prod image build.
+
+## Behind a corporate proxy
+
+If the Docker build fails with `invalid peer certificate: UnknownIssuer`, a TLS-inspecting proxy is
+re-signing HTTPS traffic. Export its root CA as PEM into `docker/certs/<name>.crt` and rebuild. The
+image installs every `*.crt` file in that folder. These files are gitignored because they are
+specific to each machine.
+
+## Roadmap
+
+- [x] uv project, Docker, compose networks, health endpoints
+- [x] `core/`: config, logging, exceptions, middleware
+- [x] Database, Alembic, migrate service
+- [x] Users module + unit/integration tests
+- [x] OAuth2 password flow, JWT, scopes, refresh rotation
+- [x] Celery worker + beat, queues, request-id propagation
+- [x] `core/email_config.py`, notifications module, Mailpit
+- [x] Internal router + service-to-service auth
+- [ ] Social OAuth providers (optional, not planned for now)
+- [x] pre-commit, CI workflow

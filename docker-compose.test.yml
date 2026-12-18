@@ -1,0 +1,65 @@
+# Isolated test stack: its own Postgres (in-memory) and Redis on a private network.
+#   docker compose -f docker-compose.test.yml run --rm --build test
+#   docker compose -f docker-compose.test.yml down -v
+
+name: fastapi-template-test
+
+services:
+  test:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: dev
+    image: fastapi-template:dev
+    command: pytest --cov=app --cov-report=term-missing
+    environment:
+      APP_ENV: test
+      LOG_LEVEL: WARNING
+      LOG_FORMAT: console
+      DB_HOST: db-test
+      DB_PORT: "5432"
+      DB_USER: app
+      DB_PASSWORD: app
+      DB_NAME: app_test
+      REDIS_URL: redis://redis-test:6379/0
+      CELERY_BROKER_URL: redis://redis-test:6379/1
+      CELERY_RESULT_BACKEND: redis://redis-test:6379/2
+      EMAIL_ENABLED: "false"
+    volumes:
+      - ./app:/app/app
+      - ./tests:/app/tests
+      - ./pyproject.toml:/app/pyproject.toml:ro
+    networks: [test]
+    depends_on:
+      db-test:
+        condition: service_healthy
+      redis-test:
+        condition: service_healthy
+
+  db-test:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    networks: [test]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis-test:
+    image: redis:7-alpine
+    networks: [test]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+networks:
+  test:
+    internal: true

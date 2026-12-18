@@ -1,0 +1,41 @@
+# Production overrides.  Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# Provide real secrets through .env (or your orchestrator's secret store).
+
+x-prod-app: &prod-app
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+    target: prod
+  image: fastapi-template:prod
+  volumes: !reset []
+
+services:
+  api:
+    <<: *prod-app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4 --proxy-headers --forwarded-allow-ips "*"
+    environment: !override
+      SERVICE_NAME: api
+
+  migrate:
+    <<: *prod-app
+
+  worker:
+    <<: *prod-app
+    command: celery -A app.worker.celery_app worker -Q default,maintenance,emails --concurrency 4 -n worker@%h
+    environment: !override
+      SERVICE_NAME: worker
+
+  scheduler:
+    <<: *prod-app
+    command: celery -A app.worker.celery_app beat --schedule /tmp/celerybeat-schedule --pidfile=
+    environment: !override
+      SERVICE_NAME: scheduler
+    # The prod image's HEALTHCHECK probes the HTTP API; beat has none.
+    healthcheck:
+      disable: true
+
+  # Use a real SMTP provider in prod (EMAIL_SMTP_*); Mailpit only starts with
+  # --profile dev-tools.
+  mailpit:
+    profiles: [dev-tools]

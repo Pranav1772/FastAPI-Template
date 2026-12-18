@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<p>Hi {{ full_name or "there" }},</p>
+<p>Your {{ app_name }} account is ready.</p>
+<p>
+  <a href="{{ frontend_url }}/login" style="display:inline-block; padding:10px 20px; background:#2563eb; color:#ffffff; text-decoration:none; border-radius:6px;">Sign in</a>
+</p>
+<p style="color:#71717a;">If you didn't create this account, you can ignore this email.</p>
+{% endblock %}

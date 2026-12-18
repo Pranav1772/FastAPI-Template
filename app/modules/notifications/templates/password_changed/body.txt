@@ -1,0 +1,6 @@
+Hi {{ full_name or "there" }},
+
+The password for your {{ app_name }} account was changed on {{ changed_at }}.
+You have been signed out on every device.
+
+If you didn't do this, contact support immediately.
