@@ -1,24 +1,42 @@
 # FastAPI Template
 
+[![CI](https://github.com/Pranav1772/FastAPI-Template/actions/workflows/ci.yml/badge.svg)](https://github.com/Pranav1772/FastAPI-Template/actions/workflows/ci.yml)
+
 Production-style FastAPI backend template. Everything runs in Docker: API, database, cache, a Celery
 background worker, a Celery beat scheduler and (in dev) a Mailpit mail catcher. Dependencies are managed with [uv](https://docs.astral.sh/uv/).
 
 | | |
 |---|---|
+| Language | Python 3.13 |
 | Framework | FastAPI, Pydantic v2, pydantic-settings |
-| Database | PostgreSQL 16, SQLAlchemy 2.0 (async, asyncpg), Alembic |
+| Database | PostgreSQL 16, SQLAlchemy 2.1 (async, asyncpg), Alembic |
 | Cache / broker | Redis 7 |
-| Background jobs | Celery 5 (worker + beat) |
+| Background jobs | Celery 5.7 (worker + beat) |
 | Email | SMTP (stdlib) + Jinja2 templates; Mailpit in dev |
+| Auth | OAuth2 password flow, JWT (PyJWT), argon2 (pwdlib) |
 | Testing | pytest, pytest-asyncio, httpx, pytest-cov |
-| Tooling | uv, Ruff (lint and format), mypy (strict), pre-commit, GitHub Actions |
+| Tooling | uv, Ruff (lint and format), mypy (strict), pre-commit, GitHub Actions, Dependabot |
+
+Exact versions are pinned in `uv.lock`; `pyproject.toml` holds the minimum versions.
+
+## Prerequisites
+
+- **Docker Desktop** (or Docker Engine with Compose v2), running. Everything else runs in containers.
+- **uv**, only for work outside Docker: git hooks, unit tests, lint and type checks.
+- **git**. `make` is optional; every command below also works without it.
 
 ## Quick start
 
 ```bash
-cp .env.example .env            # then change DB_PASSWORD
+git clone https://github.com/Pranav1772/FastAPI-Template.git
+cd FastAPI-Template
+cp .env.example .env            # then change DB_PASSWORD and the secret keys
 docker compose up -d --build    # db → redis → migrate → api, worker, scheduler
+uv sync && uv run pre-commit install   # optional: local tooling and git hooks
 ```
+
+If `docker compose` reports that it can't connect to `dockerDesktopLinuxEngine`, Docker Desktop
+isn't running. Start it and try again.
 
 - API docs: http://localhost:8000/docs
 - Liveness: http://localhost:8000/health/live
@@ -38,6 +56,8 @@ Code under `app/` is bind-mounted. The API, the worker and the scheduler restart
 | Task | Command |
 |---|---|
 | Start / stop | `docker compose up -d --build` / `docker compose down` |
+| After `git pull` changes dependencies | `docker compose up -d --build` (containers keep old packages until the image is rebuilt) |
+| Container status | `docker compose ps -a` |
 | Logs | `docker compose logs -f api worker scheduler` |
 | Ping the workers | `docker compose exec worker celery -A app.worker.celery_app inspect ping` |
 | Queues a worker consumes | `docker compose exec worker celery -A app.worker.celery_app inspect active_queues` |
@@ -352,10 +372,36 @@ The hooks need `uv` on your `PATH`, including when you commit from an IDE.
 | Migrations and full suite | In the Docker test stack: migration upgrade → `alembic check` (models match migrations) → downgrade to base → upgrade. Then the full suite, which fails if coverage drops below 85% (`fail_under` in `pyproject.toml`) |
 | Production image | The `prod` target builds and imports the app, and all three compose files are valid |
 
-Docker layers are cached between runs. Dependabot (`.github/dependabot.yml`) opens weekly update
-PRs for Python packages (uv), GitHub Actions and base images.
+Docker layers are cached between runs. When several commits land quickly, CI cancels the runs for
+older commits, so a "cancelled" run is not a failure.
 
 `make ci` runs the same checks locally, except the prod image build.
+
+### Dependency updates (Dependabot)
+
+Dependabot (`.github/dependabot.yml`) checks weekly and opens a pull request for each update:
+
+| What it watches | How updates arrive |
+|---|---|
+| Python packages (`uv`) | Minor and patch updates together in one `python-minor-patch` PR; each major update in its own PR |
+| GitHub Actions in the CI workflow | One `actions` PR |
+| Python base image in `docker/Dockerfile` | One PR per update |
+
+The Postgres, Redis and Mailpit images in the compose files aren't watched; update their tags by
+hand.
+
+CI runs on every Dependabot PR. To handle them:
+
+1. **Merge** when CI is green. Read the changelog first for anything that looks like a big jump.
+2. **Merge one at a time** when several PRs change `pyproject.toml` / `uv.lock`. The others then
+   show conflicts until Dependabot rebases them (usually a minute or two). Comment
+   `@dependabot rebase` if one stays stuck.
+3. **Don't close a PR you might want later.** Dependabot treats a closed PR as "skip this version"
+   and won't propose it again.
+4. **Update locally** after merging: `git pull`, then `docker compose up -d --build`.
+
+Recommended repository setting: **Settings → General → Automatically delete head branches**, so
+merged Dependabot branches don't pile up.
 
 ## Behind a corporate proxy
 
@@ -374,5 +420,4 @@ specific to each machine.
 - [x] Celery worker + beat, queues, request-id propagation
 - [x] `core/email_config.py`, notifications module, Mailpit
 - [x] Internal router + service-to-service auth
-- [ ] Social OAuth providers (optional, not planned for now)
 - [x] pre-commit, CI workflow
