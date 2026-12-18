@@ -6,7 +6,11 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Match every package explicitly: with only `update-types`, Dependabot
+      # opened one PR per package. Major bumps stay outside the group so each
+      # breaking upgrade gets its own PR.
       python-minor-patch:
+        patterns: ["*"]
         update-types: [minor, patch]
 
   - package-ecosystem: github-actions
