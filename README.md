@@ -457,6 +457,78 @@ CI runs on every Dependabot PR. To handle them:
 Recommended repository setting: **Settings → General → Automatically delete head branches**, so
 merged Dependabot branches don't pile up.
 
+## Git workflow
+
+`main` is protected: every change reaches it through a pull request with a green CI run. Work on
+one branch per feature.
+
+### Branch names
+
+A type prefix, then a short kebab-case description:
+
+| Prefix | For | Example |
+|---|---|---|
+| `feat/` | New functionality | `feat/orders-module` |
+| `fix/` | Bug fixes | `fix/refresh-token-expiry` |
+| `docs/` | Documentation only | `docs/deployment-guide` |
+| `refactor/` | Restructuring with no change in behaviour | `refactor/user-service` |
+| `chore/` | Tooling, config, dependencies | `chore/bump-postgres-17` |
+| `ci/` | GitHub Actions changes | `ci/cache-pre-commit` |
+
+Dependabot creates its own `dependabot/...` branches.
+
+### Day to day
+
+```bash
+git switch main && git pull                # 1. start from the latest main
+git switch -c feat/orders-module           # 2. one branch per feature
+# 3. work and commit; the pre-commit hooks run on every commit
+git push -u origin feat/orders-module      # 4. publish the branch
+```
+
+5. **Open a pull request** into `main`. After a push, GitHub shows a **Compare & pull request**
+   button on the repository page, or go to
+   `https://github.com/Pranav1772/FastAPI-Template/compare/main...<branch>?expand=1`.
+6. **Wait for CI.** All four checks must pass: lint and type-check, unit tests, migrations and
+   full suite, production image. Push more commits to the same branch to fix anything.
+7. **Squash and merge.** The feature lands on `main` as a single commit titled after the PR, and
+   GitHub deletes the remote branch.
+8. **Clean up locally:**
+
+   ```bash
+   git switch main && git pull && git branch -d feat/orders-module
+   ```
+
+   `git branch -d` can refuse a squash-merged branch as "not fully merged". Once the PR shows
+   **Merged**, delete it with `git branch -D` instead.
+
+If `main` moves on while your PR is open, GitHub asks for the branch to be updated. Click **Update
+branch** on the PR, or run `git switch feat/orders-module && git pull origin main` and push.
+
+### Keep branches small
+
+- **One concern per branch:** a feature, a fix or a refactor, not all three.
+- **Short-lived:** merge within a few days. Long-running branches drift from `main` and conflict.
+- **Migrations:** if a feature adds an Alembic migration and someone else's migration merges
+  first, regenerate or re-parent yours before merging. CI's `alembic check` catches a broken
+  migration chain.
+- **Pre-merge check:** CI already runs `docker compose -f docker-compose.test.yml run --rm --build
+  test`; run it locally before pushing to get faster feedback.
+
+### Repository settings that enforce this
+
+Configured in **Settings → Rules → Rulesets** (`protect-main`, targeting the default branch):
+
+- **Deletions:** `main` can't be deleted.
+- **Force pushes:** blocked.
+- **Pull request required:** 0 approvals for a single maintainer. Raise it when the team grows,
+  because GitHub doesn't let authors approve their own PRs.
+- **Status checks:** the four CI jobs must pass, and the branch must be up to date with `main`.
+- **Bypass list:** empty, so admins follow the same rules.
+
+In **Settings → General → Pull Requests**, only squash merging is allowed, and head branches are
+deleted automatically after merge.
+
 ## Behind a corporate proxy
 
 If the Docker build fails with `invalid peer certificate: UnknownIssuer`, a TLS-inspecting proxy is
