@@ -14,6 +14,7 @@ background worker, a Celery beat scheduler and (in dev) a Mailpit mail catcher. 
 | Background jobs | Celery 5.7 (worker + beat) |
 | Email | SMTP (stdlib) + Jinja2 templates; Mailpit in dev |
 | Auth | OAuth2 password flow, JWT (PyJWT), argon2 (pwdlib) |
+| AI | Model-agnostic LLM layer; adapter for any OpenAI-compatible API (OpenAI, Ollama, vLLM, ...) |
 | Testing | pytest, pytest-asyncio, httpx, pytest-cov |
 | Tooling | uv, Ruff (lint and format), mypy (strict), pre-commit, GitHub Actions, Dependabot |
 
@@ -93,6 +94,7 @@ app/
 │   ├── internal_auth.py    # service-to-service tokens (worker → api)
 │   ├── internal_client.py  # InternalApiClient: sync httpx client for /internal
 │   ├── http_client.py      # HttpClient / AsyncHttpClient for third-party APIs
+│   ├── ai/                 # model-agnostic LLM layer (see "AI (any model)")
 │   └── redis.py            # shared async Redis client
 ├── db/
 │   ├── base.py             # Base, naming convention, UUID/timestamp mixins
@@ -114,6 +116,8 @@ app/
 ├── common/pagination.py    # Pagination dependency + Page[T]
 ├── cli.py                  # python -m app.cli bootstrap | create-superuser | send-test-email | http-check
 ├── integrations/<provider>/ # third-party API clients (settings, schemas, client)
+├── prompts/                # AI prompt templates (Jinja2), e.g. chat_system.txt
+├── modules/ai/             # ai.generate task (no AI endpoints)
 ├── modules/notifications/  # email: service (queue), tasks (send), templates/, sender
 └── modules/<domain>/       # one folder per business domain
     ├── models.py           # SQLAlchemy models
@@ -204,7 +208,8 @@ from a service. Don't raise `HTTPException` in business code.
 Call `setup_logging(settings.log, service_name=...)` once per process. Every line carries
 `service` and `request_id`. Set `LOG_FORMAT=json` in deployed environments and `console` locally.
 The worker and scheduler set this up through a Celery signal and take their service name from
-`SERVICE_NAME`.
+`SERVICE_NAME`. Celery's "Task ... succeeded" line shows `<not logged>` instead of the task's
+return value, which can hold personal data.
 
 ### Background jobs (Celery)
 
@@ -233,7 +238,7 @@ send_receipt_task.delay(str(order.id))
   another event loop.
 - **Request id:** when the API enqueues a job, the current `X-Request-ID` travels in the message
   headers, and every log line the task writes carries it. Jobs started by beat use their task id.
-- **Queues:** `default`, `maintenance` and `emails`. The dev worker consumes all three. In production you can run
+- **Queues:** `default`, `maintenance`, `emails` and `ai`. The dev worker consumes all four. In production you can run
   separate workers per queue (`-Q maintenance`) so housekeeping never delays user-facing jobs.
 - **Periodic jobs** live in `app/worker/schedule.py` (UTC). Run exactly one scheduler, or every
   job runs once per scheduler. The template ships with an hourly purge of expired refresh tokens and a stats report every
@@ -367,6 +372,102 @@ with HttpClient("acme", base_url="https://api.acme.com") as acme:
 - **Tests:** pass `transport=httpx.MockTransport(handler)` and `sleep=` (to skip real waits). See
   `tests/unit/core/test_http_client.py`. Tests never reach the internet.
 - **Not for our own services:** worker → API calls use `InternalApiClient` (see Internal API).
+
+### AI (any model)
+
+`app/core/ai/` gives every project the same plumbing whatever model it picks. Feature code talks to
+`LLMClient` and never imports a vendor SDK, so changing provider or model is an `.env` change.
+
+**AI is for backend code only.** The template has no AI endpoints and no AI scope: users cannot
+reach a model through the API. Developers call it from their own services and tasks, e.g. a quiz
+app generating questions. To give clients AI later (a chatbot, say), add your own route with its
+own scope, grant that scope only to the users who should have it, and limit it with
+`AIRateLimiter`.
+
+| `AI_PROVIDER` | Use |
+|---|---|
+| *(empty, default)* | AI is off: calls raise `AIDisabledError` (503 `ai_disabled` if inside a request) |
+| `echo` | Replies with your last message. No key or network; for local development |
+| `openai_compatible` | Any server with an OpenAI-style `/chat/completions`: OpenAI, Azure OpenAI, Ollama, vLLM, LM Studio, OpenRouter, Groq, Together, Mistral, DeepSeek, ... |
+| `fake` | Scripted replies, for tests |
+| `package.module:Factory` | Your own adapter, e.g. a vendor SDK (see `app/integrations/__init__.py`) |
+
+```bash
+# .env — examples
+AI_PROVIDER=openai_compatible
+AI_BASE_URL=https://api.openai.com/v1                 # or http://host.docker.internal:11434/v1 for Ollama
+AI_API_KEY=sk-...
+AI_MODEL=gpt-4o-mini
+```
+
+```python
+from app.core.ai import LLMDep, LLMRequest, Message, render_prompt
+
+# in a service (async); the shared client comes from the LLMDep dependency
+response = await llm.generate(
+    LLMRequest(system=render_prompt("summarize"), messages=[Message.user(text)]),
+    feature="summaries", user_id=str(user.id),   # labels for the usage log line
+)
+
+# a validated Pydantic object instead of text
+class Sentiment(BaseModel):
+    label: Literal["positive", "neutral", "negative"]
+    score: float
+
+sentiment = await llm.generate_structured(LLMRequest(messages=[Message.user(review)]), Sentiment)
+
+# example: a Q&A app generating multiple-choice questions
+class Question(BaseModel):
+    question: str
+    options: list[str] = Field(min_length=4, max_length=4)
+    answer_index: int = Field(ge=0, le=3)
+
+class Quiz(BaseModel):
+    questions: list[Question]
+
+quiz = await llm.generate_structured(
+    LLMRequest(messages=[Message.user(f"Write 5 questions about {topic}.")]),
+    Quiz, feature="quiz",
+)   # a validated Quiz; save it with your repository
+
+# streaming: "text" events, then one "done" event with usage
+async for event in llm.stream(request): ...
+
+# in a Celery task: a new client per task (each task has its own event loop)
+async with create_llm() as llm: ...
+```
+
+- **Request types** (`app/core/ai/types.py`): `LLMRequest` (messages, system, model, max_tokens,
+  temperature, json_schema, tools, `provider_options`) and `LLMResponse` (text, tool_calls,
+  finish_reason, model, usage). Anything a provider offers beyond these goes in
+  `provider_options`, passed through unchanged. With `openai_compatible` it is merged into the JSON
+  body, and a key set to `None` removes it, e.g. `{"max_tokens": None, "max_completion_tokens": 500}`.
+- **Structured output:** `generate_structured()` sends the schema as an instruction and, with
+  `openai_compatible`, as `response_format` (`AI_STRUCTURED_OUTPUT_MODE`: `json_schema`,
+  `json_object` or `prompt` for servers without it). An invalid reply is sent back with the
+  validation errors (`AI_STRUCTURED_OUTPUT_RETRIES`), then 502 `ai_invalid_output`.
+- **Tools:** `Tool(name, description, ArgsModel, handler)` and `run_tool_loop(llm, request, tools)`
+  (`app/core/ai/tools.py`). Arguments are validated before your handler runs. Build tools per
+  request so each handler checks the current user's permissions; a tool must never do more than
+  the user could through the API.
+- **Prompts:** `app/prompts/<name>.txt`, rendered with `render_prompt("<name>", **values)`. Keep
+  user input in user messages, never in the system prompt.
+- **If you add an AI endpoint:** protect it with its own scope (not given to regular users by
+  default), call `AIRateLimiter(redis, limit_per_minute=...).check(str(user.id))` (429
+  `ai_rate_limited` with `Retry-After`), accept only `user` / `assistant` messages from clients,
+  and choose the model and system prompt on the server.
+- **Background:** the `ai.generate` task runs on the `ai` queue and retries when the provider is
+  unavailable. For real features, write your own task that saves what you need.
+- **Errors:** provider failures are the usual `upstream_error` / `upstream_unavailable` /
+  `upstream_timeout`. `openai_compatible` uses `AsyncHttpClient`, so timeouts (`AI_TIMEOUT_SECONDS`),
+  retries, proxy and TLS settings (`HTTP_CLIENT_*`) all apply.
+- **Logging:** one line per call on `app.ai` with provider, model, feature, user id, input/output
+  tokens, duration and finish reason, so token usage can be reported per user and per feature.
+  Prompts and replies are never logged.
+- **Tests:** use `LLMClient(FakeProvider(settings, replies=[...]), settings)`, or override `get_llm`
+  with it in API tests; see `tests/unit/core/ai/`. Tests never call a real model.
+- **Not included:** saving conversations (add a table in your module if you need history) and
+  document search / embeddings (needs a vector store such as pgvector).
 
 ### Adding a module
 

@@ -15,6 +15,8 @@ class TaskQueue(StrEnum):
     MAINTENANCE = "maintenance"
     # Outgoing mail; slow SMTP servers must not block other jobs.
     EMAILS = "emails"
+    # AI generation: slow, and limited by the provider's rate limits.
+    AI = "ai"
 
 
 TASK_QUEUES = tuple(Queue(queue.value, routing_key=queue.value) for queue in TaskQueue)
@@ -22,4 +24,5 @@ TASK_QUEUES = tuple(Queue(queue.value, routing_key=queue.value) for queue in Tas
 TASK_ROUTES: dict[str, dict[str, str]] = {
     "auth.purge_*": {"queue": TaskQueue.MAINTENANCE.value},
     "notifications.*": {"queue": TaskQueue.EMAILS.value},
+    "ai.*": {"queue": TaskQueue.AI.value},
 }

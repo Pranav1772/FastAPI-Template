@@ -1,6 +1,6 @@
 """The Celery application.
 
-    worker:  celery -A app.worker.celery_app worker -Q default,maintenance,emails
+    worker:  celery -A app.worker.celery_app worker -Q default,maintenance,emails,ai
     beat:    celery -A app.worker.celery_app beat
 
 To add tasks to a module, create `app/modules/<name>/tasks.py` and list it in
@@ -19,6 +19,7 @@ TASK_MODULES = [
     "app.worker.tasks",
     "app.modules.auth.tasks",
     "app.modules.notifications.tasks",
+    "app.modules.ai.tasks",
 ]
 
 

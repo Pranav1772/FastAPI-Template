@@ -22,7 +22,7 @@ services:
 
   worker:
     <<: *prod-app
-    command: celery -A app.worker.celery_app worker -Q default,maintenance,emails --concurrency 4 -n worker@%h
+    command: celery -A app.worker.celery_app worker -Q default,maintenance,emails,ai --concurrency 4 -n worker@%h
     environment: !override
       SERVICE_NAME: worker
 

@@ -1,3 +1,4 @@
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -6,8 +7,11 @@ import pytest
 from app.core.logging_config import request_id_ctx
 from app.worker.signals import (
     REQUEST_ID_HEADER,
+    TASK_TRACE_LOGGER,
+    HideTaskResultFilter,
     attach_request_id,
     bind_request_id,
+    configure_logging,
     unbind_request_id,
 )
 from app.worker.tasks import ping
@@ -70,3 +74,26 @@ def test_ping_runs_eagerly_with_request_id_bound() -> None:
 def test_ping_sees_the_propagated_request_id() -> None:
     result = ping.apply(headers={REQUEST_ID_HEADER: "req-abc"})
     assert result.get()["request_id"] == "req-abc"
+
+
+def test_task_result_is_not_logged() -> None:
+    record = logging.LogRecord(
+        "celery.app.trace",
+        logging.INFO,
+        __file__,
+        1,
+        "Task %(name)s[%(id)s] succeeded in %(runtime)ss: %(return_value)s",
+        None,
+        None,
+    )
+    record.args = {"name": "ai.generate", "id": "1", "runtime": 0.1, "return_value": "secret"}
+
+    assert HideTaskResultFilter().filter(record)
+    assert record.getMessage() == "Task ai.generate[1] succeeded in 0.1s: <not logged>"
+
+
+def test_configure_logging_installs_the_filter_once() -> None:
+    configure_logging()
+    configure_logging()
+    filters = logging.getLogger(TASK_TRACE_LOGGER).filters
+    assert sum(isinstance(f, HideTaskResultFilter) for f in filters) == 1
