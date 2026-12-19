@@ -162,6 +162,39 @@ class HttpClientSettings(EnvSettings):
     user_agent: str = "fastapi-template"
 
 
+class AISettings(EnvSettings):
+    """Model-agnostic LLM settings (app/core/ai). Each project picks its own
+    provider and model; nothing AI-related runs while `provider` is empty."""
+
+    model_config = SettingsConfigDict(env_prefix="AI_")
+
+    # A registered name (openai_compatible, echo, fake) or "package.module:factory"
+    # for a custom adapter. Empty = AI is off; calls raise AIDisabledError.
+    provider: str = ""
+    model: str = ""
+    # For openai_compatible: e.g. https://api.openai.com/v1, http://ollama:11434/v1
+    base_url: str = ""
+    api_key: SecretStr | None = None
+    # Generation is slow; this replaces HTTP_CLIENT_TIMEOUT_SECONDS for AI calls.
+    timeout_seconds: float = Field(default=120, gt=0)
+    max_tokens: int = Field(default=1024, ge=1)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    # How structured output is requested from openai_compatible servers:
+    # json_schema (strict schema), json_object (any JSON), or prompt (instructions only).
+    structured_output_mode: Literal["json_schema", "json_object", "prompt"] = "json_schema"
+    # Extra tries when a model's JSON does not match the expected schema.
+    structured_output_retries: int = Field(default=1, ge=0, le=5)
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_key_is_none(cls, value: object) -> object:
+        return None if value == "" else value
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.provider)
+
+
 def _is_dev_secret(secret: SecretStr) -> bool:
     value = secret.get_secret_value()
     return value in (INSECURE_DEV_SECRET, INSECURE_DEV_INTERNAL_SECRET) or value.startswith(
@@ -179,6 +212,7 @@ class Settings(BaseModel):
     email: EmailSettings = Field(default_factory=EmailSettings)
     internal: InternalSettings = Field(default_factory=InternalSettings)
     http: HttpClientSettings = Field(default_factory=HttpClientSettings)
+    ai: AISettings = Field(default_factory=AISettings)
 
     @model_validator(mode="after")
     def _no_dev_secrets_in_deployed_envs(self) -> Self:

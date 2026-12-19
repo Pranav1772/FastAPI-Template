@@ -17,6 +17,7 @@ def test_tasks_are_registered() -> None:
         "system.ping",
         "auth.purge_expired_refresh_tokens",
         "notifications.send_email",
+        "ai.generate",
     } <= set(celery_app.tasks)
 
 
@@ -24,6 +25,7 @@ def test_routing() -> None:
     assert _queue_for("system.ping") == TaskQueue.DEFAULT
     assert _queue_for("auth.purge_expired_refresh_tokens") == TaskQueue.MAINTENANCE
     assert _queue_for("notifications.send_email") == TaskQueue.EMAILS
+    assert _queue_for("ai.generate") == TaskQueue.AI
 
 
 def test_every_scheduled_job_points_at_a_registered_task() -> None:

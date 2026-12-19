@@ -298,3 +298,66 @@ def test_x509_strict_can_be_relaxed_but_still_verifies() -> None:
     assert not context.verify_flags & ssl.VERIFY_X509_STRICT
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname
+
+
+# ── Streaming ───────────────────────────────────────────────────────────
+
+
+def _async_client(handler: Callable[[httpx.Request], httpx.Response]) -> AsyncHttpClient:
+    return AsyncHttpClient(
+        "acme", base_url=BASE_URL, settings=SETTINGS, transport=httpx.MockTransport(handler)
+    )
+
+
+async def test_stream_yields_response_lines() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=b"data: 1\n\ndata: 2\n\n")
+
+    token = request_id_ctx.set("req-stream")
+    try:
+        async with (
+            _async_client(handler) as client,
+            client.stream("post", "/v1/events", json={}) as response,
+        ):
+            lines = [line async for line in response.aiter_lines() if line]
+    finally:
+        request_id_ctx.reset(token)
+
+    assert lines == ["data: 1", "data: 2"]
+    assert seen[0].method == "POST"
+    assert seen[0].headers["X-Request-ID"] == "req-stream"
+
+
+async def test_stream_error_status_raises_and_is_not_retried() -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(503)
+
+    async with _async_client(handler) as client:
+        with pytest.raises(ExternalServiceUnavailableError) as info:
+            async with client.stream("GET", "/v1/events"):
+                pass
+    assert info.value.upstream_status == 503
+    assert len(calls) == 1
+
+
+async def test_stream_connection_error_is_mapped() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    async with _async_client(handler) as client:
+        with pytest.raises(ExternalServiceUnavailableError):
+            async with client.stream("GET", "/v1/events"):
+                pass
+
+
+async def test_stream_error_while_reading_is_mapped() -> None:
+    async with _async_client(lambda _: httpx.Response(200, content=b"x")) as client:
+        with pytest.raises(ExternalServiceTimeoutError):
+            async with client.stream("GET", "/v1/events"):
+                raise httpx.ReadTimeout("slow")

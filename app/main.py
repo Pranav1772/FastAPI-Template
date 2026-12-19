@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.health import router as health_router
 from app.api.internal.router import router as internal_router
 from app.api.v1.router import api_router as api_v1_router
+from app.core.ai.client import close_llm
 from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging_config import setup_logging
@@ -30,6 +31,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
     await engine.dispose()
     await close_redis()
+    await close_llm()
     logger.info("Shutdown complete")
 
 

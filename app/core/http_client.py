@@ -28,6 +28,9 @@ Every call gets:
     standard error envelope (502 or 504); Celery tasks can autoretry on
     `ExternalServiceUnavailableError`.
 
+`AsyncHttpClient.stream()` reads a reply as it arrives (server-sent events,
+large downloads). It is never retried: part of the reply may already be used.
+
 Reuse one client per provider where you can: each client keeps its own
 connection pool, and a new one pays for a fresh TLS handshake.
 
@@ -39,7 +42,8 @@ import logging
 import random
 import ssl
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, Self
 
@@ -390,6 +394,44 @@ class AsyncHttpClient(_BaseClient):
             if raise_for_status and response.is_error:
                 raise self._error_for_response(response)
             return response
+
+    @asynccontextmanager
+    async def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[httpx.Response]:
+        """Send a request and yield the response before its body is read:
+
+            async with client.stream("POST", "/v1/chat", json=body) as response:
+                async for line in response.aiter_lines():
+                    ...
+
+        Error statuses raise like `request()`; so do connection errors and
+        timeouts while reading. The logged duration is the time to the headers."""
+        request = self._http.build_request(
+            method.upper(), url, headers=self._call_headers(headers), **kwargs
+        )
+        started = time.perf_counter()
+        try:
+            response = await self._http.send(request, stream=True)
+        except httpx.TransportError as exc:
+            self._log(request, started, 1, error=exc)
+            raise self._error_for_exception(exc) from exc
+        try:
+            self._log(request, started, 1, response=response)
+            if response.is_error:
+                await response.aread()
+                raise self._error_for_response(response)
+            try:
+                yield response
+            except httpx.TransportError as exc:
+                raise self._error_for_exception(exc) from exc
+        finally:
+            await response.aclose()
 
     async def get(self, url: str, **kwargs: Any) -> httpx.Response:
         return await self.request("GET", url, **kwargs)

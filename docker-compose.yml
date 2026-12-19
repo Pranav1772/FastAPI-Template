@@ -55,7 +55,7 @@ services:
     <<: *app
     command: >-
       watchfiles --filter python
-      "celery -A app.worker.celery_app worker -Q default,maintenance,emails --concurrency 2 -n worker@%h"
+      "celery -A app.worker.celery_app worker -Q default,maintenance,emails,ai --concurrency 2 -n worker@%h"
       app
     environment:
       SERVICE_NAME: worker
